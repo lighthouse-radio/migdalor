@@ -1,13 +1,25 @@
 name: Stale check
 
-# Fails (and GitHub emails the repo owner) if no commit to episodes.json
-# has happened in the last 10 days — signals that either update.pl is broken
-# or GitHub's scheduled runs are being skipped.
+# Fails (and GitHub emails the repo owner) when the auto-update has fallen
+# behind the site. Right after each "Update episodes" run, it re-runs
+# update.pl against kzradio.net without committing. If that would add
+# episodes, they are on the site but missing from episodes.json.
+# A week with no new episode is therefore not an alarm. update.pl already
+# skips guest/special episodes, so those never count as missing.
+#
+# The daily schedule is a backstop for update runs that stop altogether:
+# it fails only if episodes.json is untouched for over 21 days.
 
 on:
+  workflow_run:
+    workflows: ["Update episodes"]
+    types: [completed]
   schedule:
-    - cron: '0 10 * * *'   # Every day at 10:00 UTC (13:00 Israel) — 4h after update cron
+    - cron: '0 10 * * *'   # Every day at 10:00 UTC (13:00 Israel), age backstop only
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -17,13 +29,34 @@ jobs:
         with:
           fetch-depth: 0   # need full history to look at past commits
 
-      - name: Check episodes.json freshness
+      - name: Compare episodes.json against the site
+        if: github.event_name != 'schedule'
+        run: |
+          set +e
+          perl scripts/update.pl 2> update.log
+          rc=$?
+          cat update.log
+          if [ "$rc" -ne 0 ]; then
+            if grep -q 'fetch() failed after' update.log; then
+              echo "::warning::kzradio.net could not be reached from this runner, so the site comparison was skipped. The age backstop still applies."
+              exit 0
+            fi
+            echo "::error::update.pl failed (exit $rc), so the updater itself may be broken."
+            exit 1
+          fi
+          if ! git diff --quiet -- episodes.json; then
+            echo "::error::kzradio.net has episodes that are missing from episodes.json, so Update episodes is not committing them."
+            exit 1
+          fi
+          echo "episodes.json is up to date with kzradio.net."
+
+      - name: Age backstop
         run: |
           LAST_TS=$(git log -1 --format=%ct -- episodes.json)
           NOW_TS=$(date +%s)
           AGE_DAYS=$(( (NOW_TS - LAST_TS) / 86400 ))
           echo "Last episodes.json commit was $AGE_DAYS days ago."
-          if [ "$AGE_DAYS" -gt 10 ]; then
-            echo "::error::episodes.json has not been updated in $AGE_DAYS days — auto-update may be broken."
+          if [ "$AGE_DAYS" -gt 21 ]; then
+            echo "::error::episodes.json has not been updated in $AGE_DAYS days, so update runs may have stopped."
             exit 1
           fi
